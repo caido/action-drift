@@ -59,10 +59,10 @@ const formatDifference = (change: Change): string => {
       return `${trend} ${formatPercent(delta)}${status}`;
     }
     case "missing": {
-      return "❌ missing";
+      return change.status === "regression" ? "❌ missing" : "✅ removed";
     }
     case "added": {
-      return "🆕 added";
+      return change.status === "regression" ? "❌ added" : "🆕 added";
     }
     case "type": {
       return "⚠️ type changed";
@@ -169,6 +169,12 @@ const summaryOf = (comparison: Comparison): string => {
     lines.push(`Reports missing from this run: ${reportList(comparison.missingReports)}.`);
   }
 
+  if (comparison.emptyBaselineReports.length > 0) {
+    lines.push(
+      `Reports without a baseline, compared with no entries: ${reportList(comparison.emptyBaselineReports)}.`,
+    );
+  }
+
   return lines.join("\n\n");
 };
 
@@ -176,6 +182,8 @@ export type PullRequestCommentOptions = {
   comparison?: Comparison;
   includeMetrics: boolean;
   summary?: string;
+  /** Where the baseline came from, one line each. */
+  baselineNotes?: string[];
 };
 
 export const renderBody = (
@@ -190,6 +198,9 @@ export const renderBody = (
     markerOf(config),
     `## ${regression ? "❌" : "✅"} ${config.name}`,
     comparison ? summaryOf(comparison) : (options.summary ?? "Values collected."),
+    ...(options.baselineNotes?.length
+      ? [options.baselineNotes.map((note) => `- ${note}`).join("\n")]
+      : []),
     ...(options.includeMetrics
       ? ["### Collected values", collectedValues(config, currentReports)]
       : []),

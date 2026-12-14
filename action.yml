@@ -15,7 +15,22 @@ inputs:
     description: Cloudflare R2 bucket name
     required: true
   github-token:
-    description: Token used to create or update the pull request comment
+    description: >-
+      Token used to create or update the pull request comment, and in collect mode to fetch the
+      target branch commit for baseline-command
+    required: false
+  baseline-command:
+    description: >-
+      Collect mode, optional. Bash command that writes the target branch's JSON reports to
+      "$DRIFT_GUARD_OUTPUT". On a pull request whose target commit has no published baseline made
+      with the same command and harness, it runs on that commit, with the harness paths copied from
+      this change, and its reports serve as the baseline.
+    required: false
+  harness:
+    description: >-
+      Collect mode, optional. Paths, one per line and relative to the repository root, copied from
+      this change over the target commit before baseline-command runs. List everything the reports
+      are produced with, not the code under test.
     required: false
 
 runs:

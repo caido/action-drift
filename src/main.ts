@@ -1,12 +1,27 @@
 import * as core from "@actions/core";
 import * as github from "@actions/github";
 import { err, Result, ResultAsync } from "neverthrow";
-import { collectReports, finalizeRun, Mode, ModeUtil } from "./core";
+import {
+  collectReports,
+  finalizeRun,
+  Mode,
+  ModeUtil,
+  pullRequestTarget,
+  recordedTarget,
+} from "./core";
 import { useR2Client } from "./r2";
 import { ParserUtils, toErrorMessage } from "./utils";
+import { harnessId } from "./utils/git";
 import { readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 
 type RunResult = Result<string, string>;
+
+const lines = (input: string) =>
+  input
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
 
 const run = async (): Promise<RunResult> => {
   const mode = ModeUtil.fromString(core.getInput("mode", { required: true }));
@@ -16,6 +31,7 @@ const run = async (): Promise<RunResult> => {
   const bucket = core.getInput("bucket", { required: true });
   const configPath = core.getInput("config", { required: true });
   const token = core.getInput("github-token");
+  if (token) core.setSecret(token);
 
   const { owner, repo } = github.context.repo;
   const attempt = process.env.GITHUB_RUN_ATTEMPT ?? "1";
@@ -36,8 +52,6 @@ const run = async (): Promise<RunResult> => {
     runId,
     attempt,
     name: config.value.name,
-    branch: config.value.referenceBranch,
-    sha: github.context.sha,
   });
 
   if (client.isErr()) return err(client.error);
@@ -46,13 +60,27 @@ const run = async (): Promise<RunResult> => {
 
   switch (mode.value) {
     case Mode.COLLECT: {
-      const reportPaths = core
-        .getInput("reports", { required: true })
-        .split(/\r?\n/)
-        .map((path) => path.trim())
-        .filter(Boolean);
+      const reportPaths = lines(core.getInput("reports", { required: true }));
 
-      result = await collectReports(client.value, config.value, reportPaths);
+      const command = core.getInput("baseline-command");
+      const harness = lines(core.getInput("harness"));
+      const cwd = process.cwd();
+
+      const baseline = command
+        ? {
+            command,
+            harness,
+            harnessId: await harnessId(command, harness, cwd),
+            cwd,
+            tempDir: process.env.RUNNER_TEMP ?? tmpdir(),
+            token: token || undefined,
+            serverUrl: github.context.serverUrl,
+          }
+        : undefined;
+
+      const target = await pullRequestTarget(github.context, cwd);
+
+      result = await collectReports(client.value, config.value, reportPaths, target, baseline);
 
       break;
     }
@@ -62,7 +90,12 @@ const run = async (): Promise<RunResult> => {
         return err("github-token is required when finalizing a pull request");
       }
 
-      result = await finalizeRun(client.value, github.context, token, config.value);
+      const target = await recordedTarget(client.value, github.context);
+      if (target.isErr()) {
+        result = err(target.error);
+        break;
+      }
+      result = await finalizeRun(client.value, github.context, token, config.value, target.value);
       break;
     }
   }

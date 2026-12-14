@@ -11,6 +11,7 @@ import {
   type JsonObject,
   kindOf,
   lookup,
+  regressesOnAdded,
   resolveRules,
   type Rules,
   toBase,
@@ -36,6 +37,8 @@ export type Comparison = {
   trackedCount: number;
   newReports: string[];
   missingReports: string[];
+  /** Reports without a baseline, compared with an emptied copy of themselves (`missingBaseline: empty`). */
+  emptyBaselineReports: string[];
 };
 
 type Context = {
@@ -130,6 +133,8 @@ const compareEntries = (
   before: Map<string, Json>,
   after: Map<string, Json>,
 ): Result<void, string> => {
+  const inverted = regressesOnAdded(context.rules, path);
+
   for (const [key, beforeValue] of before) {
     const childPath = [...path, key];
     const afterValue = after.get(key);
@@ -142,7 +147,7 @@ const compareEntries = (
         path: childPath,
         kind: "missing",
         before: beforeValue,
-        status: "regression",
+        status: inverted ? "improvement" : "regression",
       });
       continue;
     }
@@ -156,11 +161,12 @@ const compareEntries = (
 
     if (before.has(key) || !isReachable(context.rules, childPath)) continue;
 
+    if (inverted) context.result.trackedCount += 1;
     push(context, {
       path: childPath,
       kind: "added",
       after: afterValue,
-      status: "improvement",
+      status: inverted ? "regression" : "improvement",
     });
   }
 
@@ -170,6 +176,7 @@ const compareEntries = (
 const compareSets = (context: Context, path: string[], before: Json[], after: Json[]) => {
   const beforeKeys = new Map(before.map((value) => [canonical(value), value]));
   const afterKeys = new Map(after.map((value) => [canonical(value), value]));
+  const inverted = regressesOnAdded(context.rules, path);
 
   for (const [key, value] of beforeKeys) {
     context.result.trackedCount += 1;
@@ -179,18 +186,19 @@ const compareSets = (context: Context, path: string[], before: Json[], after: Js
         path,
         kind: "missing",
         before: value,
-        status: "regression",
+        status: inverted ? "improvement" : "regression",
       });
     }
   }
 
   for (const [key, value] of afterKeys) {
     if (!beforeKeys.has(key)) {
+      if (inverted) context.result.trackedCount += 1;
       push(context, {
         path,
         kind: "added",
         after: value,
-        status: "improvement",
+        status: inverted ? "regression" : "improvement",
       });
     }
   }
@@ -302,6 +310,7 @@ const compare = (
     trackedCount: 0,
     newReports: [],
     missingReports: [],
+    emptyBaselineReports: [],
   };
 
   for (const [reportId, baseline] of Object.entries(baselineReports)) {
@@ -330,13 +339,57 @@ const compare = (
     if (compared.isErr()) return err(`${reportId}: ${compared.error}`);
   }
 
-  for (const reportId of Object.keys(currentReports)) {
-    if (!Object.prototype.hasOwnProperty.call(baselineReports, reportId)) {
-      result.newReports.push(reportId);
+  for (const [reportId, current] of Object.entries(currentReports)) {
+    if (Object.prototype.hasOwnProperty.call(baselineReports, reportId)) continue;
+
+    const context: Context = {
+      reportId,
+      rules: resolveRules(config, reportId),
+      result,
+    };
+
+    switch (config.missingBaseline) {
+      case "skip": {
+        result.newReports.push(reportId);
+        break;
+      }
+      case "fail": {
+        result.trackedCount += 1;
+        push(context, { path: [], kind: "added", after: current, status: "regression" });
+        break;
+      }
+      case "empty": {
+        result.emptyBaselineReports.push(reportId);
+        const compared = compareValue(
+          context,
+          [],
+          withoutAdded(current, [], context.rules),
+          current,
+        );
+        if (compared.isErr()) return err(`${reportId}: ${compared.error}`);
+        break;
+      }
     }
   }
 
   return ok(result);
+};
+
+/**
+ * A copy of the report with every object or array matched by `regressOnAdded` emptied, so that each
+ * of their entries counts as added. Used as the baseline of a report that has none.
+ */
+export const withoutAdded = (value: Json, path: string[], rules: Rules): Json => {
+  if (regressesOnAdded(rules, path)) {
+    if (Array.isArray(value)) return [];
+    if (isObject(value)) return {};
+  }
+
+  if (!isObject(value)) return value;
+
+  return Object.fromEntries(
+    Object.entries(value).map(([key, child]) => [key, withoutAdded(child, [...path, key], rules)]),
+  );
 };
 
 export const hasRegression = (comparison: Comparison): boolean =>

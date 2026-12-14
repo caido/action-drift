@@ -10,7 +10,12 @@ const RuleSetSchema = z.object({
   arrayKeys: z.record(z.string().min(1), z.string().min(1)).default({}),
   include: z.array(z.string().min(1)).default([]),
   ignore: z.array(z.string().min(1)).default([]),
+  regressOnAdded: z.array(z.string().min(1)).default([]),
 });
+
+const BranchesSchema = z
+  .union([z.string().min(1), z.array(z.string().min(1)).min(1)])
+  .transform((value) => (Array.isArray(value) ? value : [value]));
 
 const ConfigSchema = z.object({
   name: z
@@ -18,7 +23,8 @@ const ConfigSchema = z.object({
     .regex(/^[A-Za-z0-9._-]+$/, "name may only contain letters, digits, '.', '_' and '-'"),
   strict: z.boolean().default(true),
   commentMetrics: z.boolean().default(true),
-  referenceBranch: z.string().min(1),
+  referenceBranch: BranchesSchema,
+  missingBaseline: z.enum(["skip", "fail", "empty"]).default("skip"),
   retention: z.number().int().min(1).default(5),
   reportId: z.string().min(1).optional(),
   defaults: RuleSetSchema.prefault({}),
@@ -28,7 +34,7 @@ const ConfigSchema = z.object({
 export type RuleSet = z.infer<typeof RuleSetSchema>;
 export type Config = z.infer<typeof ConfigSchema>;
 
-export type CollectedReport = { id: string; document: Json };
+export type CollectedReport = { id: string; document: Json; harness?: string };
 
 const config = (content: string): Result<Config, string> => {
   const value = parse(content);

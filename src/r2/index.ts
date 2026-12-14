@@ -24,9 +24,10 @@ type R2Options = {
   runId: string;
   attempt: string;
   name: string;
-  branch: string;
-  sha: string;
 };
+
+/** Temporary reports of a run: `head` for this change, `base` for a baseline generated in the run. */
+export type Side = "head" | "base";
 
 const createClient = () => {
   const accountId = safeRequireEnv("R2_ACCOUNT_ID");
@@ -97,19 +98,22 @@ export const useR2Client = async (options: R2Options): Promise<Result<UseR2Clien
 };
 
 const createR2Methods = (client: S3Client, options: R2Options) => {
-  const { bucket, owner, repo, runId, attempt, name, branch, sha } = options;
+  const { bucket, owner, repo, runId, attempt, name } = options;
 
   const temporaryPrefix = `action-drift-guard/tmp/${owner}/${repo}/${name}/${runId}/${attempt}/`;
 
-  const baselinePrefix = `action-drift-guard/${owner}/${repo}/${name}/${encodeURIComponent(branch)}/`;
+  const baselinePrefix = (branch: string) =>
+    `action-drift-guard/${owner}/${repo}/${name}/${encodeURIComponent(branch)}/`;
 
-  const baselineKey = `${baselinePrefix}${sha}/merged.json`;
+  const baselineKey = (branch: string, sha: string) =>
+    `${baselinePrefix(branch)}${sha}/merged.json`;
 
   const uploadTemporaryReport = async (
+    side: Side,
     reportId: string,
     contents: string,
   ): Promise<Result<string, string>> => {
-    const key = `${temporaryPrefix}${encodeURIComponent(reportId)}.json`;
+    const key = `${temporaryPrefix}${side}/${encodeURIComponent(reportId)}.json`;
 
     try {
       await client.send(
@@ -124,7 +128,7 @@ const createR2Methods = (client: S3Client, options: R2Options) => {
     } catch (error) {
       if (error instanceof S3ServiceException && error.$metadata.httpStatusCode === 412) {
         return err(
-          `Report id "${reportId}" was already collected in this run; every report needs a unique id (see reportId)`,
+          `Report id "${reportId}" was already collected (${side}) in this run; every report needs a unique id (see reportId)`,
         );
       }
       throw error;
@@ -133,25 +137,28 @@ const createR2Methods = (client: S3Client, options: R2Options) => {
     return ok(key);
   };
 
-  const listTemporaryObject = async () => {
-    return (await listObjects(temporaryPrefix)).map(({ key }) => key);
+  /** Lists the temporary reports of the run, of one side or of both. */
+  const listTemporaryObject = async (side?: Side) => {
+    return (await listObjects(`${temporaryPrefix}${side ? `${side}/` : ""}`)).map(({ key }) => key);
   };
 
   const deleteTemporaryObjects = async (keys: string[]) => await deleteObjects(keys);
 
-  const uploadBaseline = async (contents: string): Promise<void> => {
+  const uploadBaseline = async (branch: string, sha: string, contents: string): Promise<string> => {
+    const key = baselineKey(branch, sha);
     await client.send(
       new PutObjectCommand({
         Bucket: bucket,
-        Key: baselineKey,
+        Key: key,
         Body: contents,
         ContentType: "application/json",
       }),
     );
+    return key;
   };
 
-  const pruneBaselines = async (retention: number): Promise<void> => {
-    const objects = await listObjects(baselinePrefix);
+  const pruneBaselines = async (branch: string, retention: number): Promise<void> => {
+    const objects = await listObjects(baselinePrefix(branch));
     objects.sort((a, b) => b.modified.getTime() - a.modified.getTime());
 
     for (const object of objects.slice(retention)) {
@@ -159,11 +166,43 @@ const createR2Methods = (client: S3Client, options: R2Options) => {
     }
   };
 
-  const latestBaseline = async (): Promise<ListedObject | undefined> => {
-    const objects = await listObjects(baselinePrefix);
+  const latestBaseline = async (branch: string): Promise<ListedObject | undefined> => {
+    const objects = await listObjects(baselinePrefix(branch));
     objects.sort((a, b) => b.modified.getTime() - a.modified.getTime());
     return objects.at(0);
   };
+
+  /** Reads an object; ok(undefined) when there is none. */
+  const readOptionalObject = async (key: string): Promise<Result<string | undefined, string>> => {
+    try {
+      return await readObject(key);
+    } catch (error) {
+      if (error instanceof S3ServiceException && error.$metadata.httpStatusCode === 404) {
+        return ok(undefined);
+      }
+      return err(toErrorMessage(error));
+    }
+  };
+
+  /** Reads the baseline published for a commit of a branch; ok(undefined) when there is none. */
+  const readBaseline = (branch: string, sha: string) =>
+    readOptionalObject(baselineKey(branch, sha));
+
+  /** The pull request target collect recorded, so that finalize compares with the same commit. */
+  const targetKey = `${temporaryPrefix}target.json`;
+
+  const uploadTarget = async (contents: string): Promise<void> => {
+    await client.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: targetKey,
+        Body: contents,
+        ContentType: "application/json",
+      }),
+    );
+  };
+
+  const readTarget = () => readOptionalObject(targetKey);
 
   const listObjects = async (prefix: string): Promise<ListedObject[]> => {
     let continuationToken: string | undefined;
@@ -206,10 +245,12 @@ const createR2Methods = (client: S3Client, options: R2Options) => {
     uploadBaseline,
     pruneBaselines,
     latestBaseline,
+    readBaseline,
+    uploadTarget,
+    readTarget,
     listTemporaryObject,
     deleteTemporaryObjects,
     readObject,
     temporaryPrefix,
-    baselineKey,
   };
 };

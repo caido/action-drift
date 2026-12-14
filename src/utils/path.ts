@@ -5,22 +5,24 @@ export type Rules = {
   arrayKeys: [string[], string][];
   include: string[][];
   ignore: string[][];
+  regressOnAdded: string[][];
 };
 
 export const splitPath = (path: string): string[] => path.split(".").filter(Boolean);
 
 export const formatPath = (segments: string[]): string => segments.join(".");
 
-const matchSegment = (pattern: string, segment: string): boolean => {
+/** Matches a whole string against a pattern in which `*` matches any characters. */
+export const matchGlob = (pattern: string, value: string): boolean => {
   if (pattern === "*") return true;
-  if (!pattern.includes("*")) return pattern === segment;
+  if (!pattern.includes("*")) return pattern === value;
 
   const source = pattern
     .split("*")
     .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
     .join(".*");
 
-  return new RegExp(`^${source}$`, "s").test(segment);
+  return new RegExp(`^${source}$`, "s").test(value);
 };
 
 /**
@@ -40,7 +42,7 @@ export const matchPath = (pattern: string[], segments: string[]): boolean => {
   }
 
   if (segments.length === 0) return false;
-  if (!matchSegment(head, segments[0])) return false;
+  if (!matchGlob(head, segments[0])) return false;
 
   return matchPath(rest, segments.slice(1));
 };
@@ -53,7 +55,7 @@ const matchPrefix = (pattern: string[], segments: string[]): boolean => {
   const [head, ...rest] = pattern;
 
   if (head === "**") return true;
-  if (!matchSegment(head, segments[0])) return false;
+  if (!matchGlob(head, segments[0])) return false;
 
   return matchPrefix(rest, segments.slice(1));
 };
@@ -91,6 +93,7 @@ export const resolveRules = (config: Config, reportId: string): Rules => {
     ),
     include: ruleSets.flatMap((ruleSet) => ruleSet.include.map(splitPath)),
     ignore: ruleSets.flatMap((ruleSet) => ruleSet.ignore.map(splitPath)),
+    regressOnAdded: ruleSets.flatMap((ruleSet) => ruleSet.regressOnAdded.map(splitPath)),
   };
 };
 
@@ -117,3 +120,11 @@ export const isTracked = (rules: Rules, segments: string[]) =>
 export const isReachable = (rules: Rules, segments: string[]) =>
   !isIgnored(rules, segments) &&
   (rules.include.length === 0 || rules.include.some((pattern) => matchPrefix(pattern, segments)));
+
+/** Whether an entry added to the object or array at this path is a regression, and a removed one an improvement. */
+export const regressesOnAdded = (rules: Rules, segments: string[]) =>
+  rules.regressOnAdded.some((pattern) => matchPath(pattern, segments));
+
+/** Whether baselines of this branch are published and used, per `referenceBranch`. */
+export const isReferenceBranch = (patterns: string[], branch: string) =>
+  patterns.some((pattern) => matchGlob(pattern, branch));

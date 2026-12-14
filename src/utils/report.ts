@@ -6,40 +6,52 @@ import { ParserUtils, type CollectedReport } from "./parse";
 const CollectedReportSchema = z.object({
   id: z.string().min(1),
   document: z.json(),
+  harness: z.string().min(1).optional(),
 });
 
 const MergedReportSchema = z.object({
   type: z.literal("action_drift_guard_merged"),
   schema_version: z.literal(2),
   reports: z.record(z.string(), z.json()),
+  harness: z.record(z.string(), z.string()).optional(),
 });
 
 export type MergedReport = {
   type: "action_drift_guard_merged";
   schema_version: 2;
   reports: Record<string, Json>;
+  /** Per report id, the harness that produced it (see collect's `harness` input). */
+  harness?: Record<string, string>;
 };
+
+const define = <T>(record: Record<string, T>, key: string, value: T) =>
+  Object.defineProperty(record, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
 
 const reports = (collected: CollectedReport[]): Result<MergedReport, string> => {
   if (collected.length === 0) return err("No JSON reports were collected");
 
   const ordered = [...collected].sort((left, right) => left.id.localeCompare(right.id));
   const merged: Record<string, Json> = {};
+  const harness: Record<string, string> = {};
 
-  for (const { id, document } of ordered) {
-    if (Object.prototype.hasOwnProperty.call(merged, id)) return err(`Duplicate report id: ${id}`);
-    Object.defineProperty(merged, id, {
-      value: document,
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
+  for (const report of ordered) {
+    if (Object.prototype.hasOwnProperty.call(merged, report.id)) {
+      return err(`Duplicate report id: ${report.id}`);
+    }
+    define(merged, report.id, report.document);
+    if (report.harness !== undefined) define(harness, report.id, report.harness);
   }
 
   return ok({
     type: "action_drift_guard_merged",
     schema_version: 2,
     reports: merged,
+    ...(Object.keys(harness).length > 0 ? { harness } : {}),
   });
 };
 
