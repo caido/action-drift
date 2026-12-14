@@ -1,0 +1,25 @@
+name: proxy-bench
+referenceBranch: main
+strict: true
+retention: 5
+commentMetrics: true
+reportId: meta.criterion.benchmark
+
+defaults:
+  thresholds:
+    "**": 0
+    "functions_timing.data.*.avg": 20
+    "functions_alloc.data.*.avg": 10
+  arrayKeys:
+    functions_timing.data: name
+    functions_alloc.data: name
+    functions_icount.data: name
+  ignore:
+    - "functions_*.data.hotpath::*"
+
+reports:
+  sommes/memoire:
+    thresholds:
+      "functions_timing.data.hotpath_demo::somme_with_allocations.avg": 50
+
+  sommes/sqlite: {}

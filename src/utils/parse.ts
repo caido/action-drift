@@ -1,73 +1,36 @@
+import { basename, extname } from "node:path";
 import { err, ok, Result } from "neverthrow";
 import { z } from "zod";
 import { parse } from "yaml";
-import { MergedReport } from "./report";
+import { isObject, type Json } from "./json";
+import { splitPath } from "./path";
 
-const FunctionMetricSchema = z.object({
-  name: z.string(),
-  avg: z.string(),
+const RuleSetSchema = z.object({
+  thresholds: z.record(z.string().min(1), z.number().min(0)).default({}),
+  arrayKeys: z.record(z.string().min(1), z.string().min(1)).default({}),
+  include: z.array(z.string().min(1)).default([]),
+  ignore: z.array(z.string().min(1)).default([]),
 });
-
-const FunctionMetricsSchema = z.object({
-  data: z
-    .array(FunctionMetricSchema)
-    .transform((data) => data.filter(({ name }) => !name.startsWith("hotpath::"))),
-});
-
-export const HotpathReportSchema = z.object({
-  type: z.string(),
-  meta: z.object({
-    criterion: z.object({
-      benchmark: z.string(),
-    }),
-  }),
-  functions_timing: FunctionMetricsSchema,
-  functions_alloc: FunctionMetricsSchema,
-  functions_icount: FunctionMetricsSchema,
-});
-
-const HotpathReportsSchema = z.object({
-  reports: z.array(HotpathReportSchema),
-});
-
-export type RawHotpathReport = z.infer<typeof HotpathReportSchema>;
-export type RawHotpathReports = z.infer<typeof HotpathReportsSchema>;
-
-const hotpathReport = (content: string): Result<RawHotpathReport, string> => {
-  const value: unknown = JSON.parse(content);
-  const result = HotpathReportSchema.safeParse(value);
-
-  if (!result.success) return err(result.error.message);
-
-  return ok(result.data);
-};
-
-const Percentages = z.object({
-  timing: z.number().min(0),
-  allocations: z.number().min(0),
-  icount: z.number().min(0),
-});
-
-const ThresholdOverrides = Percentages.partial();
-
-const BaseThresholds = ThresholdOverrides.refine(
-  (thresholds) => Object.keys(thresholds).length > 0,
-  "At least one global regression threshold is required",
-);
 
 const ConfigSchema = z.object({
+  name: z
+    .string()
+    .regex(/^[A-Za-z0-9._-]+$/, "name may only contain letters, digits, '.', '_' and '-'"),
   strict: z.boolean().default(true),
   commentMetrics: z.boolean().default(true),
   referenceBranch: z.string().min(1),
   retention: z.number().int().min(1).default(5),
-  maxRegressionPercent: BaseThresholds,
-  benchmarks: z.record(z.string().min(1), z.record(z.string().min(1), ThresholdOverrides)),
+  reportId: z.string().min(1).optional(),
+  defaults: RuleSetSchema.prefault({}),
+  reports: z.record(z.string().min(1), RuleSetSchema.prefault({})).default({}),
 });
 
+export type RuleSet = z.infer<typeof RuleSetSchema>;
 export type Config = z.infer<typeof ConfigSchema>;
-export type MetricName = "timing" | "allocations" | "icount";
 
-export const config = (content: string): Result<Config, string> => {
+export type CollectedReport = { id: string; document: Json };
+
+const config = (content: string): Result<Config, string> => {
   const value = parse(content);
   const result = ConfigSchema.safeParse(value);
 
@@ -76,96 +39,52 @@ export const config = (content: string): Result<Config, string> => {
   return ok(result.data);
 };
 
-export type HotpathReport = {
-  benchmark: string;
-  timing: Map<string, number>;
-  allocations: Map<string, number>;
-  icount: Map<string, number>;
+const safeParseJson = (content: string, source: string): Result<Json, string> => {
+  try {
+    return ok(JSON.parse(content) as Json);
+  } catch (error) {
+    return err(`Invalid JSON in ${source}: ${error instanceof Error ? error.message : error}`);
+  }
 };
 
-const parseAverage = (metric: MetricName, value: string): Result<number, string> => {
-  if (metric === "icount") {
-    const result = parseFloat(value);
+const valueAt = (document: Json, segments: string[]): Json | undefined => {
+  let current: Json | undefined = document;
 
-    return Number.isNaN(result) ? err(`icount value is not a number: ${value}`) : ok(result);
+  for (const segment of segments) {
+    if (current === undefined || !isObject(current)) return undefined;
+    current = current[segment];
   }
 
-  const match = value.trim().match(/^(-?\d+(?:\.\d+)?)\s*([^\s]*)$/);
-  if (!match) return err(`Unrecognized Hotpath ${metric} average: ${value}`);
-
-  const amount = Number(match[1]);
-  const unit = match[2].replace("μ", "µ");
-
-  const factors: Record<string, number> =
-    metric === "timing"
-      ? { ns: 1e-6, µs: 1e-3, us: 1e-3, ms: 1, s: 1000 }
-      : {
-          B: 1,
-          KB: 1_000,
-          KiB: 1_024,
-          MB: 1_000_000,
-          MiB: 1_048_576,
-          GB: 1_000_000_000,
-          GiB: 1_073_741_824,
-        };
-
-  const factor = factors[unit];
-
-  return factor === undefined
-    ? err(`Unsupported Hotpath ${metric} unit: ${unit}`)
-    : ok(amount * factor);
+  return current;
 };
 
-const parseAverages = (
-  metric: MetricName,
-  data: RawHotpathReport["functions_timing"]["data"],
-): Result<Map<string, number>, string> => {
-  const entries: [string, number][] = [];
+/** Parses one JSON report; its id comes from `reportIdPath` when set, otherwise from the file name. */
+const jsonReport = (
+  content: string,
+  filePath: string,
+  reportIdPath?: string,
+): Result<CollectedReport, string> => {
+  const document = safeParseJson(content, filePath);
+  if (document.isErr()) return err(document.error);
 
-  for (const { name, avg } of data) {
-    const parsed = parseAverage(metric, avg);
-    if (parsed.isErr()) return err(parsed.error);
-
-    entries.push([name, parsed.value]);
+  if (reportIdPath === undefined) {
+    const id = basename(filePath, extname(filePath));
+    return id
+      ? ok({ id, document: document.value })
+      : err(`Cannot derive a report id from ${filePath}`);
   }
 
-  return ok(new Map(entries));
-};
+  const id = valueAt(document.value, splitPath(reportIdPath));
 
-const flatReports = (mergedReport: MergedReport): Result<Map<string, HotpathReport>, string> => {
-  const reports = new Map<string, HotpathReport>();
-
-  for (const report of mergedReport.reports) {
-    const benchmark = report.meta.criterion.benchmark;
-
-    const timing = parseAverages("timing", report.functions_timing.data);
-    if (timing.isErr()) {
-      return err(`Failed to parse timing for ${benchmark}: ${timing.error}`);
-    }
-
-    const allocations = parseAverages("allocations", report.functions_alloc.data);
-    if (allocations.isErr()) {
-      return err(`Failed to parse allocations for ${benchmark}: ${allocations.error}`);
-    }
-
-    const icount = parseAverages("icount", report.functions_icount.data);
-    if (icount.isErr()) {
-      return err(`Failed to parse icount for ${benchmark}: ${icount.error}`);
-    }
-
-    reports.set(benchmark, {
-      benchmark,
-      timing: timing.value,
-      allocations: allocations.value,
-      icount: icount.value,
-    });
+  if (typeof id !== "string" && typeof id !== "number") {
+    return err(`Report id at "${reportIdPath}" is missing or not a string in ${filePath}`);
   }
 
-  return ok(reports);
+  return ok({ id: String(id), document: document.value });
 };
 
 export const ParserUtils = {
-  hotpathReport,
-  flatReports,
   config,
+  json: safeParseJson,
+  jsonReport,
 };

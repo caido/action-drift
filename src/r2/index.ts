@@ -23,6 +23,7 @@ type R2Options = {
   repo: string;
   runId: string;
   attempt: string;
+  name: string;
   branch: string;
   sha: string;
 };
@@ -96,28 +97,40 @@ export const useR2Client = async (options: R2Options): Promise<Result<UseR2Clien
 };
 
 const createR2Methods = (client: S3Client, options: R2Options) => {
-  const { bucket, owner, repo, runId, attempt, branch, sha } = options;
+  const { bucket, owner, repo, runId, attempt, name, branch, sha } = options;
 
-  const temporaryPrefix = `action-bench/tmp/${owner}/${repo}/${runId}/${attempt}/`;
+  const temporaryPrefix = `action-drift-guard/tmp/${owner}/${repo}/${name}/${runId}/${attempt}/`;
 
-  const baselinePrefix = `action-bench/${owner}/${repo}/${encodeURIComponent(branch)}/`;
+  const baselinePrefix = `action-drift-guard/${owner}/${repo}/${name}/${encodeURIComponent(branch)}/`;
 
   const baselineKey = `${baselinePrefix}${sha}/merged.json`;
 
-  const uploadTemporaryReport = async (benchmark: string, contents: string) => {
-    const key = `${temporaryPrefix}${encodeURIComponent(benchmark)}.json`;
+  const uploadTemporaryReport = async (
+    reportId: string,
+    contents: string,
+  ): Promise<Result<string, string>> => {
+    const key = `${temporaryPrefix}${encodeURIComponent(reportId)}.json`;
 
-    await client.send(
-      new PutObjectCommand({
-        Bucket: bucket,
-        Key: key,
-        Body: contents,
-        ContentType: "application/json",
-        IfNoneMatch: "*",
-      }),
-    );
+    try {
+      await client.send(
+        new PutObjectCommand({
+          Bucket: bucket,
+          Key: key,
+          Body: contents,
+          ContentType: "application/json",
+          IfNoneMatch: "*",
+        }),
+      );
+    } catch (error) {
+      if (error instanceof S3ServiceException && error.$metadata.httpStatusCode === 412) {
+        return err(
+          `Report id "${reportId}" was already collected in this run; every report needs a unique id (see reportId)`,
+        );
+      }
+      throw error;
+    }
 
-    return key;
+    return ok(key);
   };
 
   const listTemporaryObject = async () => {

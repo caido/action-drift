@@ -1,46 +1,64 @@
 import { err, ok, Result } from "neverthrow";
-import { HotpathReportSchema, RawHotpathReport } from "./parse";
 import z from "zod";
+import type { Json } from "./json";
+import { ParserUtils, type CollectedReport } from "./parse";
 
-const MergedReportSchema = z.object({
-  type: z.literal("hotpath_merged_report"),
-  schema_version: z.literal(1),
-  reports: z.array(HotpathReportSchema),
+const CollectedReportSchema = z.object({
+  id: z.string().min(1),
+  document: z.json(),
 });
 
-export type MergedReport = z.infer<typeof MergedReportSchema>;
+const MergedReportSchema = z.object({
+  type: z.literal("action_drift_guard_merged"),
+  schema_version: z.literal(2),
+  reports: z.record(z.string(), z.json()),
+});
 
-const reports = (reports: RawHotpathReport[]): Result<MergedReport, string> => {
-  if (reports.length === 0) return err("No Hotpath benchmark reports were collected");
+export type MergedReport = {
+  type: "action_drift_guard_merged";
+  schema_version: 2;
+  reports: Record<string, Json>;
+};
 
-  const ordered = reports
-    .map((report) => ({ id: report.meta.criterion.benchmark, report }))
-    .sort((left, right) => left.id.localeCompare(right.id));
+const reports = (collected: CollectedReport[]): Result<MergedReport, string> => {
+  if (collected.length === 0) return err("No JSON reports were collected");
 
-  const seen = new Set<string>();
+  const ordered = [...collected].sort((left, right) => left.id.localeCompare(right.id));
+  const merged: Record<string, Json> = {};
 
-  for (const { id } of ordered) {
-    if (seen.has(id)) return err(`Duplicate Hotpath benchmark report: ${id}`);
-    seen.add(id);
+  for (const { id, document } of ordered) {
+    if (Object.prototype.hasOwnProperty.call(merged, id)) return err(`Duplicate report id: ${id}`);
+    Object.defineProperty(merged, id, {
+      value: document,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
   }
 
   return ok({
-    type: "hotpath_merged_report",
-    schema_version: 1,
-    reports: ordered.map(({ report }) => report),
+    type: "action_drift_guard_merged",
+    schema_version: 2,
+    reports: merged,
   });
 };
 
-const fromText = (content: string): Result<MergedReport, string> => {
-  const value: unknown = JSON.parse(content);
-  const result = MergedReportSchema.safeParse(value);
+const collected = (content: string): Result<CollectedReport, string> =>
+  ParserUtils.json(content, "collected report").andThen((value) => {
+    const result = CollectedReportSchema.safeParse(value);
+    return result.success ? ok(result.data as CollectedReport) : err(result.error.message);
+  });
 
-  if (!result.success) return err(result.error.message);
+const fromText = (content: string): Result<MergedReport, string> =>
+  ParserUtils.json(content, "baseline").andThen((value): Result<MergedReport, string> => {
+    const result = MergedReportSchema.safeParse(value);
+    if (result.success) return ok(result.data as MergedReport);
 
-  return ok(result.data);
-};
+    return err(result.error.message);
+  });
 
 export const MergeUtils = {
   reports,
+  collected,
   fromText,
 };

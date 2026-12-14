@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "version without prefix v ex: 1.2.3"
+        description: "version without prefix v ex: 1.2.3, or 1.2.3-rc.1 for a release candidate"
         required: true
         type: string
       source_ref:
@@ -33,11 +33,11 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Version must use the format X.Y.Z, for example 1.2.3"
-            exit 1
-          fi
 
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "Version must use the format X.Y.Z or X.Y.Z-rc.N, for example 1.2.3 or 1.2.3-rc.1"
+          fi
+            
           if git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" >/dev/null 2>&1; then
             echo "Tag v${VERSION} already exists"
             exit 1
@@ -66,12 +66,19 @@ jobs:
           git tag -a "v${VERSION}" "$RELEASE_SHA" -m "Release v${VERSION}"
           git push origin "refs/tags/v${VERSION}"
 
-          MAJOR="${VERSION%%.*}"
-          git tag -f "v${MAJOR}" "$RELEASE_SHA"
-          git push --force origin "refs/tags/v${MAJOR}"
+          if [[ "$VERSION" != *-rc.* ]]; then
+            MAJOR="${VERSION%%.*}"
+            git tag -f "v${MAJOR}" "$RELEASE_SHA"
+            git push --force origin "refs/tags/v${MAJOR}"
+          fi
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
-        run: gh release create "v${VERSION}" --generate-notes
+        run: |
+          if [[ "$VERSION" == *-rc.* ]]; then
+            gh release create "v${VERSION}" --generate-notes --prerelease
+          else
+            gh release create "v${VERSION}" --generate-notes
+          fi

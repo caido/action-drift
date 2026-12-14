@@ -1,7 +1,14 @@
+import { Context } from "@actions/github/lib/context";
 import { err, ok, Result, ResultAsync } from "neverthrow";
 import { UseR2Client } from "../r2";
-import { Config, MergedReport, MergeUtils, ParserUtils, toErrorMessage } from "../utils";
-import { Context } from "@actions/github/lib/context";
+import {
+  type Config,
+  isInGroup,
+  Json,
+  type MergedReport,
+  MergeUtils,
+  toErrorMessage,
+} from "../utils";
 import { updatePullRequestComment } from "./comment";
 import { CompareUtils } from "./compare";
 
@@ -19,7 +26,7 @@ export const finalizeRun = async (
     temporaryKeys.map((key) =>
       ResultAsync.fromPromise(client.readObject(key), toErrorMessage)
         .andThen((result) => result)
-        .andThen((content) => ParserUtils.hotpathReport(content)),
+        .andThen((content) => MergeUtils.collected(content)),
     ),
   );
 
@@ -27,45 +34,40 @@ export const finalizeRun = async (
 
   if (firstError?.isErr()) return err(firstError.error);
 
-  const rawReports = reportResults.flatMap((result) => (result.isOk() ? [result.value] : []));
+  const collected = reportResults.flatMap((result) => (result.isOk() ? [result.value] : []));
 
-  const mergedJson = MergeUtils.reports(rawReports);
+  const merged = MergeUtils.reports(collected);
 
-  if (mergedJson.isErr()) return err(mergedJson.error);
+  if (merged.isErr()) return err(merged.error);
 
-  const currentReports = ParserUtils.flatReports(mergedJson.value);
+  const currentReports = merged.value.reports;
+  const currentReportIds = Object.keys(currentReports);
 
-  if (currentReports.isErr()) return err(currentReports.error);
-
-  const currentBenchmarkIds = [...currentReports.value.keys()];
-
-  const missingBenchmarkGroups = Object.keys(config.benchmarks).filter(
-    (group) => !currentBenchmarkIds.some((id) => id === group || id.startsWith(`${group}/`)),
+  const missingReportGroups = Object.keys(config.reports).filter(
+    (group) => !currentReportIds.some((id) => isInGroup(id, group)),
   );
 
-  if (config.strict && missingBenchmarkGroups.length > 0) {
-    return err(`Missing configured benchmark group(s): ${missingBenchmarkGroups.join(", ")}`);
+  if (config.strict && missingReportGroups.length > 0) {
+    return err(`Missing configured report(s): ${missingReportGroups.join(", ")}`);
   }
+
   const eventName = context.eventName;
 
-  if (eventName === "push") return onPush(client, context, config, temporaryKeys, mergedJson.value);
+  if (eventName === "push") return onPush(client, context, config, temporaryKeys, merged.value);
 
   if (eventName !== "pull_request") return onOtherEvent(client, eventName, temporaryKeys);
 
   const baseline = await client.latestBaseline();
 
-  if (baseline === undefined) {
-    if (config.commentMetrics) {
-      const comment = await updatePullRequestComment(token, currentReports.value, {
-        includeMetrics: true,
-        summary: `No baseline exists for ${config.referenceBranch}; comparison skipped.`,
-      });
-      if (comment.isErr()) return err(comment.error);
-    }
-
-    await client.deleteTemporaryObjects(temporaryKeys);
-    return ok(`No baseline exists for ${config.referenceBranch}; comparison skipped`);
-  }
+  if (baseline === undefined)
+    return skip(
+      `No baseline exists for ${config.referenceBranch}`,
+      client,
+      token,
+      config,
+      currentReports,
+      temporaryKeys,
+    );
 
   const baselineContent = await client.readObject(baseline.key);
   if (baselineContent.isErr()) return err(baselineContent.error);
@@ -73,22 +75,14 @@ export const finalizeRun = async (
   const baselineMerged = MergeUtils.fromText(baselineContent.value);
   if (baselineMerged.isErr()) return err(baselineMerged.error);
 
-  const baselineReports = ParserUtils.flatReports(baselineMerged.value);
-  if (baselineReports.isErr()) return err(baselineReports.error);
-
-  const comparison = CompareUtils.compare(config, currentReports.value, baselineReports.value);
+  const comparison = CompareUtils.compare(config, currentReports, baselineMerged.value.reports);
 
   if (comparison.isErr()) return err(comparison.error);
 
-  const hasRegressionDetected = [
-    ...comparison.value.timing,
-    ...comparison.value.allocations,
-    ...comparison.value.icount,
-  ].some((change) => change.exceedsThreshold);
+  const hasRegressionDetected = CompareUtils.hasRegression(comparison.value);
 
-  const comment = await updatePullRequestComment(token, currentReports.value, {
+  const comment = await updatePullRequestComment(token, config, currentReports, {
     comparison: comparison.value,
-    hasRegression: hasRegressionDetected,
     includeMetrics: config.commentMetrics,
   });
   if (comment.isErr()) return err(comment.error);
@@ -96,10 +90,30 @@ export const finalizeRun = async (
   await client.deleteTemporaryObjects(temporaryKeys);
 
   if (hasRegressionDetected) {
-    return err("One or more benchmark metrics exceeded their regression threshold");
+    return err("One or more fields regressed compared to the baseline");
   }
 
-  return ok("every benchmark respect is own threshold");
+  return ok("Every field matches or improves on the baseline");
+};
+
+const skip = async (
+  reason: string,
+  client: UseR2Client,
+  token: string,
+  config: Config,
+  currentReports: Record<string, Json>,
+  temporaryKeys: string[],
+) => {
+  if (config.commentMetrics) {
+    const comment = await updatePullRequestComment(token, config, currentReports, {
+      includeMetrics: true,
+      summary: `${reason}; comparison skipped.`,
+    });
+    if (comment.isErr()) return err(comment.error);
+  }
+
+  await client.deleteTemporaryObjects(temporaryKeys);
+  return ok(`${reason}; comparison skipped`);
 };
 
 const onPush = async (
@@ -107,7 +121,7 @@ const onPush = async (
   context: Context,
   config: Config,
   temporaryKeys: string[],
-  mergedJson: MergedReport,
+  merged: MergedReport,
 ) => {
   const branch = context.ref.replace(/^refs\/heads\//, "");
   await client.deleteTemporaryObjects(temporaryKeys);
@@ -116,7 +130,7 @@ const onPush = async (
     return ok(`Not publishing baseline: ${branch} is not the reference branch`);
   }
 
-  await client.uploadBaseline(JSON.stringify(mergedJson));
+  await client.uploadBaseline(JSON.stringify(merged));
   await client.pruneBaselines(config.retention);
   return ok(`Published baseline ${client.baselineKey}`);
 };

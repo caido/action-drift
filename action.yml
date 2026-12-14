@@ -1,15 +1,15 @@
-name: Caido Action Bench
-description: Collects one Hotpath report per run, compares configured functions with an R2 baseline, and updates the PR comment
+name: Caido Action Drift Guard
+description: Collects JSON reports, compares them field by field with an R2 baseline, and updates the PR comment
 
 inputs:
   mode:
-    description: "collect uploads one Hotpath report; finalize merges reports and compares or publishes a baseline"
+    description: "collect uploads JSON reports; finalize merges reports and compares or publishes a baseline"
     required: true
   config:
-    description: Path to the action-bench YAML config (required in all modes)
+    description: Path to the drift guard YAML config (required in all modes)
     required: true
   reports:
-    description: Multiline list of raw Hotpath JSON report paths, one path per line (required in collect mode)
+    description: Multiline list of JSON report paths, one path per line (required in collect mode)
     required: false
   bucket:
     description: Cloudflare R2 bucket name
