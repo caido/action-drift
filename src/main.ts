@@ -1,7 +1,14 @@
 import * as core from "@actions/core";
 import * as github from "@actions/github";
 import { err, Result, ResultAsync } from "neverthrow";
-import { collectReports, finalizeRun, Mode, ModeUtil, pullRequestTarget } from "./core";
+import {
+  collectReports,
+  finalizeRun,
+  Mode,
+  ModeUtil,
+  pullRequestTarget,
+  recordedTarget,
+} from "./core";
 import { useR2Client } from "./r2";
 import { ParserUtils, toErrorMessage } from "./utils";
 import { harnessId } from "./utils/git";
@@ -83,8 +90,12 @@ const run = async (): Promise<RunResult> => {
         return err("github-token is required when finalizing a pull request");
       }
 
-      const target = await pullRequestTarget(github.context);
-      result = await finalizeRun(client.value, github.context, token, config.value, target);
+      const target = await recordedTarget(client.value, github.context);
+      if (target.isErr()) {
+        result = err(target.error);
+        break;
+      }
+      result = await finalizeRun(client.value, github.context, token, config.value, target.value);
       break;
     }
   }

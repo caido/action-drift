@@ -101,7 +101,8 @@ export const finalizeRun = async (
 ): Promise<Result<string, string>> => {
   const headKeys = await client.listTemporaryObject("head");
   const baseKeys = await client.listTemporaryObject("base");
-  const temporaryKeys = [...headKeys, ...baseKeys];
+  // Every object of the run, the recorded target included, is deleted once finalized.
+  const temporaryKeys = await client.listTemporaryObject();
 
   if (headKeys.length === 0)
     return err(`No reports were collected for this run (${client.temporaryPrefix})`);

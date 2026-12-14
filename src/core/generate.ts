@@ -1,8 +1,11 @@
-import { cp, mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { err, ok, Result } from "neverthrow";
 import { git, runCommand } from "../utils/git";
 import { toErrorMessage } from "../utils";
+
+/** A JSON report read from disk; its path gives the report id when `reportId` is not set. */
+export type ReportFile = { path: string; contents: string };
 
 export type GenerateOptions = {
   /** Bash command that writes JSON reports to "$DRIFT_GUARD_OUTPUT". */
@@ -20,6 +23,11 @@ export type GenerateOptions = {
   /** Server of the `origin` remote, for the token's header. */
   serverUrl?: string;
 };
+
+export const readReportFile = async (path: string): Promise<ReportFile> => ({
+  path,
+  contents: await readFile(path, "utf8"),
+});
 
 const checkHarnessPath = (path: string): Result<string, string> => {
   const normalized = normalize(path);
@@ -69,11 +77,11 @@ const copyHarness = async (paths: string[], from: string, to: string) => {
 /**
  * Generates a baseline when none was published for the target commit: runs the command on the
  * target commit with this change's harness, so both runs execute the same tests the same way.
- * Returns the paths of the JSON reports the command wrote.
+ * Returns the JSON reports the command wrote.
  */
 export const generateBaseline = async (
   options: GenerateOptions,
-): Promise<Result<string[], string>> => {
+): Promise<Result<ReportFile[], string>> => {
   const harness: string[] = [];
   for (const path of options.harness) {
     const checked = checkHarnessPath(path);
@@ -97,16 +105,16 @@ export const generateBaseline = async (
     });
     if (code !== 0) return err(`The baseline command exited with ${code}`);
 
-    const reports = (await readdir(output))
+    const paths = (await readdir(output))
       .filter((file) => file.endsWith(".json"))
       .sort()
       .map((file) => join(output, file));
 
-    if (reports.length === 0) {
+    if (paths.length === 0) {
       return err("The baseline command wrote no JSON report to $DRIFT_GUARD_OUTPUT");
     }
 
-    return ok(reports);
+    return ok(await Promise.all(paths.map(readReportFile)));
   } catch (error) {
     return err(toErrorMessage(error));
   } finally {
@@ -114,5 +122,6 @@ export const generateBaseline = async (
       await git(["worktree", "remove", "--force", worktree], options.cwd).catch(() => undefined);
     }
     await rm(worktree, { recursive: true, force: true });
+    await rm(output, { recursive: true, force: true });
   }
 };

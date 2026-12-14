@@ -172,13 +172,10 @@ const createR2Methods = (client: S3Client, options: R2Options) => {
     return objects.at(0);
   };
 
-  /** Reads the baseline published for a commit of a branch; ok(undefined) when there is none. */
-  const readBaseline = async (
-    branch: string,
-    sha: string,
-  ): Promise<Result<string | undefined, string>> => {
+  /** Reads an object; ok(undefined) when there is none. */
+  const readOptionalObject = async (key: string): Promise<Result<string | undefined, string>> => {
     try {
-      return await readObject(baselineKey(branch, sha));
+      return await readObject(key);
     } catch (error) {
       if (error instanceof S3ServiceException && error.$metadata.httpStatusCode === 404) {
         return ok(undefined);
@@ -186,6 +183,26 @@ const createR2Methods = (client: S3Client, options: R2Options) => {
       return err(toErrorMessage(error));
     }
   };
+
+  /** Reads the baseline published for a commit of a branch; ok(undefined) when there is none. */
+  const readBaseline = (branch: string, sha: string) =>
+    readOptionalObject(baselineKey(branch, sha));
+
+  /** The pull request target collect recorded, so that finalize compares with the same commit. */
+  const targetKey = `${temporaryPrefix}target.json`;
+
+  const uploadTarget = async (contents: string): Promise<void> => {
+    await client.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: targetKey,
+        Body: contents,
+        ContentType: "application/json",
+      }),
+    );
+  };
+
+  const readTarget = () => readOptionalObject(targetKey);
 
   const listObjects = async (prefix: string): Promise<ListedObject[]> => {
     let continuationToken: string | undefined;
@@ -229,10 +246,11 @@ const createR2Methods = (client: S3Client, options: R2Options) => {
     pruneBaselines,
     latestBaseline,
     readBaseline,
+    uploadTarget,
+    readTarget,
     listTemporaryObject,
     deleteTemporaryObjects,
     readObject,
     temporaryPrefix,
-    baselineKey,
   };
 };

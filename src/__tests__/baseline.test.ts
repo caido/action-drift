@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readdirSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { renderBody } from "../core/comment";
 import { CompareUtils, type Comparison, withoutAdded } from "../core/compare";
 import { generateBaseline } from "../core/generate";
+import { parseTarget } from "../core/target";
 import {
   type Config,
   type Json,
@@ -248,19 +249,16 @@ describe("git", () => {
     git("commit", "-qm", "change");
 
     const command = 'bash harness/run.sh > "$DRIFT_GUARD_OUTPUT/suite.json"';
+    const tempDir = mkdtempSync(join(tmpdir(), "drift-guard-temp-"));
     const reports = (
-      await generateBaseline({
-        command,
-        harness: ["harness"],
-        sha: base,
-        cwd: dir,
-        tempDir: mkdtempSync(join(tmpdir(), "drift-guard-temp-")),
-      })
+      await generateBaseline({ command, harness: ["harness"], sha: base, cwd: dir, tempDir })
     )._unsafeUnwrap();
 
     assert.equal(reports.length, 1);
-    assert.deepEqual(JSON.parse(readFileSync(reports[0], "utf8")), { code: "base" });
+    assert.match(reports[0].path, /suite\.json$/);
+    assert.deepEqual(JSON.parse(reports[0].contents), { code: "base" });
     assert.equal(git("worktree", "list").split("\n").length, 1);
+    assert.deepEqual(readdirSync(tempDir), []);
 
     const id = await harnessId(command, ["harness"], dir);
     assert.equal(id, await harnessId(command, ["harness"], dir));
@@ -287,5 +285,14 @@ describe("git", () => {
 
     const escape = await generateBaseline({ ...options, command: "true", harness: ["../x"] });
     assert.match(escape._unsafeUnwrapErr(), /relative to the repository root/);
+  });
+});
+
+describe("target", () => {
+  it("reads the target collect recorded", () => {
+    const target = { branch: "dev", sha: "abc" };
+    assert.deepEqual(parseTarget(JSON.stringify(target))._unsafeUnwrap(), target);
+    assert.ok(parseTarget('{"branch":"dev"}').isErr());
+    assert.ok(parseTarget("not json").isErr());
   });
 });

@@ -1,36 +1,31 @@
 import * as core from "@actions/core";
-import { readFile } from "node:fs/promises";
 import { err, ok, Result } from "neverthrow";
 import { type Side, type UseR2Client } from "../r2";
 import { type Config, isReferenceBranch, MergeUtils, ParserUtils } from "../utils";
-import { generateBaseline } from "./generate";
+import {
+  generateBaseline,
+  type GenerateOptions,
+  readReportFile,
+  type ReportFile,
+} from "./generate";
 import { type Target } from "./target";
 
-export type BaselineOptions = {
-  /** Bash command that writes the target branch's JSON reports to "$DRIFT_GUARD_OUTPUT". */
-  command: string;
-  /** Paths copied from this change over the target branch before the command runs. */
-  harness: string[];
+export type BaselineOptions = Omit<GenerateOptions, "sha"> & {
   /** Identifies the command and harness, see `harnessId`. */
   harnessId: string;
-  cwd: string;
-  tempDir: string;
-  token?: string;
-  serverUrl?: string;
 };
 
 const uploadReports = async (
   client: UseR2Client,
   config: Config,
   side: Side,
-  reportPaths: string[],
+  files: ReportFile[],
   harness: string | undefined,
 ): Promise<Result<string[], string>> => {
   const ids: string[] = [];
 
-  for (const reportPath of reportPaths) {
-    const contents = await readFile(reportPath, "utf8");
-    const result = ParserUtils.jsonReport(contents, reportPath, config.reportId);
+  for (const file of files) {
+    const result = ParserUtils.jsonReport(file.contents, file.path, config.reportId);
 
     if (result.isErr()) return err(result.error);
 
@@ -100,12 +95,18 @@ export const collectReports = async (
     return err("At least one report path is required");
   }
 
-  const ids = await uploadReports(client, config, "head", reportPaths, baseline?.harnessId);
+  const files = await Promise.all(reportPaths.map(readReportFile));
+  const ids = await uploadReports(client, config, "head", files, baseline?.harnessId);
   if (ids.isErr()) return err(ids.error);
 
   const collected = `Collected ${ids.value.length} JSON report(s)`;
 
-  if (!target || !baseline) return ok(collected);
+  if (!target) return ok(collected);
+
+  // Finalize may run without a checkout: it compares with the commit recorded here.
+  await client.uploadTarget(JSON.stringify(target));
+
+  if (!baseline) return ok(collected);
 
   if (await hasPublishedBaseline(client, config, target, ids.value, baseline.harnessId)) {
     return ok(`${collected}; the baseline of ${target.sha} is published`);
