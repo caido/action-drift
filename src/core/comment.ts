@@ -202,7 +202,13 @@ export const renderBody = (
       ? [options.baselineNotes.map((note) => `- ${note}`).join("\n")]
       : []),
     ...(options.includeMetrics
-      ? ["### Collected values", collectedValues(config, currentReports)]
+      ? [
+          "<details>",
+          "<summary>Collected values</summary>",
+          "",
+          collectedValues(config, currentReports),
+          "</details>",
+        ]
       : []),
     ...(comparison
       ? [
@@ -240,9 +246,19 @@ export const updatePullRequestComment = async (
   const existing = comments.find((comment) => comment.body?.includes(markerOf(config)));
 
   if (existing) {
-    await octokit.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+    await octokit.rest.issues.updateComment({
+      owner,
+      repo,
+      comment_id: existing.id,
+      body,
+    });
   } else {
-    await octokit.rest.issues.createComment({ owner, repo, issue_number: issueNumber, body });
+    await octokit.rest.issues.createComment({
+      owner,
+      repo,
+      issue_number: issueNumber,
+      body,
+    });
   }
 
   return ok(`Updated ${config.name} pull request comment`);
